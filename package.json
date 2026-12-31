@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "mongodb": "^7.10.1",
+    "mongodb": "^8.0.0",
     "mongoose": "^9.13.6"
   },
   "devDependencies": {
