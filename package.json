@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "mongodb": "^7.10.1",
-    "mongoose": "^9.13.6"
+    "mongoose": "^9.13.7"
   },
   "devDependencies": {
     "@types/bun": "^1.4.5",
