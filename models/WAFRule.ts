@@ -4,9 +4,10 @@ const WAFRuleSchema = new mongoose.Schema(
   {
     name: { type: String, required: true, trim: true },
     expression: { type: String, required: true },
+    language: { type: String, enum: ["wafl"], default: "wafl" },
     action: {
       type: String,
-      enum: ["BLOCK", "ALLOW", "LOG"],
+      enum: ["BLOCK", "ALLOW", "LOG", "CHALLENGE"],
       default: "BLOCK",
     },
     priority: { type: Number, default: 0 },
