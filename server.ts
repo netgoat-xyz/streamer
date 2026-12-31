@@ -2,7 +2,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import mongoose from "mongoose";
-import { parseExpression, typecheck } from "../../packages/wafl/src/index";
+import { parseExpression, typecheck } from "./packages/wafl/src/index";
 import DNSRecordModel from "./models/DNSRecord";
 import DomainModel from "./models/Domain";
 import ProxyConfigModel from "./models/ProxyConfig";

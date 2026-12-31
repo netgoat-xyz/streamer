@@ -1,14 +1,13 @@
 # syntax=docker/dockerfile:1
 
 FROM oven/bun:1.4.5-alpine AS build
-WORKDIR /workspace
-COPY services/stream-server/package.json services/stream-server/bun.lock ./services/stream-server/
-COPY packages/wafl ./packages/wafl
-WORKDIR /workspace/services/stream-server
+WORKDIR /app
+COPY package.json bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile
-COPY services/stream-server/server.ts ./server.ts
-COPY services/stream-server/models ./models
+COPY packages/wafl ./packages/wafl
+COPY server.ts ./
+COPY models ./models
 RUN bun build --compile --minify --sourcemap=none server.ts --outfile /out/stream-server
 
 FROM alpine:3.25.1

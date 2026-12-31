@@ -276,15 +276,13 @@ The production image compiles the server and its models into a single binary on
 Alpine, runs as UID `10001` on port `8787`, and health-checks `/health`.
 
 ```bash
-docker build -f services/stream-server/Dockerfile -t netgoat-stream-server .
+docker build -t netgoat-stream-server .
 ```
 
 ## Documentation
 
-- [Stream server service guide](../../apps/docs/content/docs/services/stream-server.mdx)
-- [Distributed agents guide](../../apps/docs/content/docs/deployment/distributed.mdx)
 - [Environment template](.env.example) and [Dockerfile](Dockerfile)
-- [MongoDB seed script](scripts/seed-mongo.ts)
+- [MongoDB seed script](scripts/seed-mongo.ts) and [local seed script](scripts/seed-local.ts)
 
 ## Roadmap
 
