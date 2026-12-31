@@ -2,7 +2,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import mongoose from "mongoose";
-import { compileAgentExpression } from "../../packages/wafl/src/index";
+import { parseExpression, typecheck } from "../../packages/wafl/src/index";
 import DNSRecordModel from "./models/DNSRecord";
 import DomainModel from "./models/Domain";
 import ProxyConfigModel from "./models/ProxyConfig";
@@ -1511,24 +1511,24 @@ export function buildDNSZones(documents: readonly unknown[]): { zones: DNSZone[]
 function normalizeWafRule(rule: PlainRecord, scopeId: string, scopeHosts?: string[]): WafRule | null {
   if (rule.enabled === false) return null;
   const name = textValue(rule.name);
-  let expression = textValue(rule.expression);
+  const expression = textValue(rule.expression);
   if (!name || !expression) return null;
   if (scopeId && (!scopeHosts || scopeHosts.length === 0)) return null;
   const rawAction = textValue(rule.action).toUpperCase();
-  const language = textValue(rule.language);
-  if (language === "wafl" && !["ALLOW", "LOG", "BLOCK"].includes(rawAction)) {
-    throw new Error(`WAFL rule '${name}' uses action '${rawAction || "(empty)"}', which the current edge runtime cannot enforce.`);
+  const language = textValue(rule.language).toLowerCase();
+  if (language && language !== "wafl") {
+    throw new Error(`WAF rule '${name}' uses unsupported language '${language}'; only WAFL 1.0 is supported.`);
   }
   const action = rawAction === "ALLOW" || rawAction === "LOG" || rawAction === "BLOCK" || rawAction === "CHALLENGE"
     ? rawAction
     : "BLOCK";
-  if (language === "wafl") {
-    const compiled = compileAgentExpression(expression);
-    if (!compiled.expression) {
-      const diagnostic = compiled.diagnostics.find((item) => item.severity === "error");
-      throw new Error(`WAFL rule '${name}' cannot be sent to the edge: ${diagnostic?.code ?? "INVALID_EXPRESSION"} ${diagnostic?.message ?? "invalid expression"}`);
-    }
-    expression = compiled.expression;
+  const parsed = parseExpression(expression);
+  const checked = typecheck(parsed.expression);
+  const diagnostic = [...parsed.diagnostics, ...checked.diagnostics].find((item) => item.severity === "error");
+  if (diagnostic || checked.typed.type !== "boolean") {
+    const code = diagnostic?.code ?? "TYPE_MISMATCH";
+    const message = diagnostic?.message ?? `Rule expression must evaluate to a boolean, found ${checked.typed.type}.`;
+    throw new Error(`WAFL rule '${name}' cannot be sent to the edge: ${code} ${message}`);
   }
   const rawPriority = Number(rule.priority);
   return {

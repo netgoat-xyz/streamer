@@ -18,7 +18,7 @@ const AccessControlSchema = new mongoose.Schema({
 const SubdomainWAFRuleSchema = new mongoose.Schema({
   name: { type: String, required: true },
   expression: { type: String, required: true },
-  language: { type: String, enum: ["wafl", "wafscript"] },
+  language: { type: String, enum: ["wafl"], default: "wafl" },
   action: { type: String, enum: ['BLOCK', 'ALLOW', 'LOG', 'CHALLENGE'], default: 'BLOCK' },
   priority: { type: Number, default: 0 },
   enabled: { type: Boolean, default: true },
@@ -60,7 +60,7 @@ const SubdomainSchema = new mongoose.Schema({
 const DomainWAFRuleSchema = new mongoose.Schema({
   name: { type: String, required: true },
   expression: { type: String, required: true },
-  language: { type: String, enum: ["wafl", "wafscript"] },
+  language: { type: String, enum: ["wafl"], default: "wafl" },
   action: { type: String, enum: ['BLOCK', 'ALLOW', 'LOG', 'CHALLENGE'], default: 'BLOCK' },
   priority: { type: Number, default: 0 },
   enabled: { type: Boolean, default: true },

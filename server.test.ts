@@ -396,8 +396,8 @@ describe("buildCachedState", () => {
             { subdomain: "old", full_domain: "old.example.com", active: false },
           ],
           waf_rules: [
-            { _id: "rule-1", name: "block bots", expression: "bot", priority: 10 },
-            { name: "disabled", expression: "never", enabled: false },
+            { _id: "rule-1", name: "block bots", expression: 'request.path starts_with "/bot"', language: "wafl", priority: 10 },
+            { name: "disabled", expression: 'request.path == "/disabled"', enabled: false },
           ],
         },
         { _id: "domain-2", domain: "disabled.example", active: false },
@@ -418,7 +418,7 @@ describe("buildCachedState", () => {
         },
       ],
       globalRuleDocs: [
-        { _id: "global-1", name: "global", expression: "attack", action: "allow", priority: 20 },
+        { _id: "global-1", name: "global", expression: 'request.path starts_with "/api"', language: "wafl", action: "allow", priority: 20 },
       ],
       userDocs: [
         { _id: "user-1", name: "Alice", email: "ALICE@example.com" },
@@ -452,7 +452,7 @@ describe("buildCachedState", () => {
     expect(published.cas_enabled).toBe(true);
   });
 
-  test("compiles global WAFL rules into edge expressions", () => {
+  test("publishes valid WAFL rules unchanged to the edge", () => {
     const state = buildCachedState({
       domainDocs: [],
       proxyConfigDocs: [],
@@ -468,7 +468,38 @@ describe("buildCachedState", () => {
       settingsDoc: {},
     });
     expect(state.waf_rules.find((rule) => rule.name === "header block")?.expression)
-      .toBe('header["x-netgoat-test"] == "block"');
+      .toBe('request.headers["x-netgoat-test"] == "block"');
+  });
+
+  test("rejects invalid or legacy WAF rules before publishing a snapshot", () => {
+    const base = {
+      domainDocs: [],
+      proxyConfigDocs: [],
+      userDocs: [],
+      settingsDoc: {},
+    };
+    expect(() => buildCachedState({
+      ...base,
+      globalRuleDocs: [{
+        _id: "global-bad",
+        name: "bad wafl",
+        expression: 'Path == "/admin"',
+        language: "wafl",
+        action: "block",
+        priority: 80,
+      }],
+    })).toThrow("UNKNOWN_FIELD");
+    expect(() => buildCachedState({
+      ...base,
+      globalRuleDocs: [{
+        _id: "global-legacy",
+        name: "legacy language",
+        expression: 'request.path == "/admin"',
+        language: "wafscript",
+        action: "block",
+        priority: 80,
+      }],
+    })).toThrow("unsupported language");
   });
 
   test("scopes proxy WAF rules to their resolved route host", () => {
@@ -476,8 +507,8 @@ describe("buildCachedState", () => {
       domainDocs: [{ _id: "domain-1", domain: "example.com", subdomains: [{ subdomain: "api" }] }],
       proxyConfigDocs: [{ _id: "proxy-1", domain_id: "domain-1", subdomain: "api" }],
       globalRuleDocs: [
-        { _id: "scoped", name: "api only", expression: "Path == '/private'", proxy_config_id: "proxy-1" },
-        { _id: "stale", name: "stale scope", expression: "true", proxy_config_id: "missing" },
+        { _id: "scoped", name: "api only", expression: 'request.path == "/private"', language: "wafl", proxy_config_id: "proxy-1" },
+        { _id: "stale", name: "stale scope", expression: "true", language: "wafl", proxy_config_id: "missing" },
       ],
       userDocs: [],
       settingsDoc: {},
@@ -677,7 +708,7 @@ describe("buildCachedState", () => {
         certificate_pem: "DOMAIN CERT",
         private_key_pem: "DOMAIN KEY",
         access_control: { mode: "allowlist", cidrs: ["10.0.0.0/8"] },
-        waf_rules: [{ name: "zone", expression: "bot" }],
+        waf_rules: [{ name: "zone", expression: 'request.path contains "/zone"', language: "wafl" }],
         subdomains: [{
           _id: "sub-1",
           subdomain: "api",
@@ -686,7 +717,7 @@ describe("buildCachedState", () => {
           certificate_pem: "API CERT",
           private_key_pem: "API KEY",
           access_control: { mode: "inherit" },
-          waf_rules: [{ name: "api only", expression: "Path == '/admin'" }],
+          waf_rules: [{ name: "api only", expression: 'request.path == "/admin"', language: "wafl" }],
         }, {
           subdomain: "cdn",
           full_domain: "cdn.example.com",
@@ -893,7 +924,7 @@ describe("normalizeSeedData", () => {
   test("keeps embedded route data and maps users to the frontend collection schema", () => {
     const seed = normalizeSeedData({
       domains: [{ domain: "example.com", subdomains: [{ subdomain: "api" }] }],
-      waf_rules: [{ name: "global", expression: "attack" }],
+      waf_rules: [{ name: "global", expression: 'request.path contains "/attack"', language: "wafl" }],
       users: [{ username: "alice", email: "alice@example.com" }],
       users_configured: true,
       user_domains_configured: true,

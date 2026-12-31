@@ -44,10 +44,10 @@ retried in the background.
 - **Abuse-detection policy publishing.** Validates and clamps numeric limits,
   canonicalizes IPv4/IPv6/CIDR allowlist entries (deduplicated, at most 64),
   and publishes the policy to agents through `/domains` and `/agent-config`.
-- **WAFL 1.0 validation.** Compiles WAFL conditions to the bounded edge
-  expression subset supported by the Go agent; only `block`, `allow`, and
-  `log` actions are accepted. An invalid rule keeps the previous snapshot
-  active.
+- **WAFL 1.0 validation.** Parses and type-checks WAFL boolean expressions
+  directly and publishes the original expression unchanged to the Go agent.
+  Database actions are limited to `ALLOW`, `BLOCK`, `LOG`, and `CHALLENGE`.
+  An invalid rule keeps the previous snapshot active.
 - **Explicit replacement signals.** `users_configured`,
   `user_domains_configured`, and `plugins_configured` let operators replace
   agent-side collections intentionally, including with an empty list.
@@ -149,12 +149,11 @@ MongoDB was unavailable.
   active.
 - **WAF rules.** Domain and subdomain rules carry a normalized `hosts` list so
   a route-scoped rule cannot become global; rules whose route no longer exists
-  are omitted. WAFL 1.0 rules are checked and compiled to the bounded edge
-  expression subset (method, normalized path, host, scheme, literal
-  query/header lookups, bounded body fields, TLS version, client IP CIDR).
-  Named datasets, detector signals, challenge, redirect, and rate-limit
-  actions are rejected until the edge runtime supports them. Legacy compiled
-  expression rules remain supported.
+  are omitted. Rules must be valid WAFL 1.0 boolean expressions with no named
+  datasets. The stream server parses and type-checks each expression and
+  publishes the original WAFL unchanged to agents. Legacy `wafscript` rules
+  and edge-specific expression lowering are not supported. Database actions
+  are limited to `ALLOW`, `BLOCK`, `LOG`, and `CHALLENGE`.
 - **Full-replacement signals.** `users_configured`,
   `user_domains_configured`, and `plugins_configured` are explicit replacement
   flags sourced from the `Settings` collection. A true flag with an empty list
@@ -292,8 +291,8 @@ docker build -f services/stream-server/Dockerfile -t netgoat-stream-server .
 - Add snapshot refresh metrics and structured audit events for configuration
   changes.
 - Explore configuration history and rollback for agent runtime settings.
-- Expand the accepted WAFL action set once the Go edge runtime supports
-  challenge, redirect, and rate-limit actions.
+- Expose structured WAFL redirect and rate-limit policy actions through the
+  control plane and database schema.
 - Broaden integration coverage around MongoDB outages and concurrent config
   updates.
 
