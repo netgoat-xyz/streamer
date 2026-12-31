@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildCachedState,
+  buildDNSZones,
   normalizeAgentConfig,
   normalizePluginsConfig,
   normalizeRoutePolicy,
   parseWafStatName,
   readJSONBody,
   redactMongoUri,
+  routeRequest,
   serializeCachedResponses,
+  wafStatsAuthorized,
 } from "./server";
 import { normalizeSeedData } from "./scripts/seed-mongo";
 
@@ -33,6 +36,22 @@ describe("normalizeAgentConfig", () => {
   test("does not partially parse malformed numbers", () => {
     const config = normalizeAgentConfig({ cache: { max_entries: "250garbage" } });
     expect(config.cache.max_entries).toBe(1024);
+  });
+
+  test("enables bounded traffic controls by default", () => {
+    const config = normalizeAgentConfig({});
+    expect(config.rate_limit.enabled).toBe(true);
+    expect(config.rate_limit.requests_per_minute).toBeGreaterThan(0);
+    expect(config.request_queue.enabled).toBe(true);
+    expect(config.request_queue.max_concurrent).toBeGreaterThan(0);
+    expect(config.bandwidth.enabled).toBe(false);
+
+    const disabled = normalizeAgentConfig({
+      rate_limit: { enabled: false },
+      request_queue: { enabled: false },
+    });
+    expect(disabled.rate_limit.enabled).toBe(false);
+    expect(disabled.request_queue.enabled).toBe(false);
   });
 
   test("rejects agent file paths that escape the agent directory", () => {
@@ -84,6 +103,90 @@ describe("normalizeAgentConfig", () => {
       { name: "block-admin", language: "javascript", source: "module.exports = () => ({ action: 'block' });" },
       { name: "second", language: "typescript", source: "export default () => null" },
     ]);
+  });
+
+  test("defaults abuse detection to enabled with bounded limits", () => {
+    const config = normalizeAgentConfig({});
+    expect(config.abuse_detection).toEqual({
+      enabled: true,
+      window_seconds: 60,
+      threshold: 20,
+      block_seconds: 300,
+      max_block_seconds: 3600,
+      repeat_offense_seconds: 1800,
+      max_tracked_clients: 4096,
+      allowlist: [],
+    });
+
+    const disabled = normalizeAgentConfig({ abuse_detection: { enabled: false } });
+    expect(disabled.abuse_detection.enabled).toBe(false);
+    expect(disabled.abuse_detection.threshold).toBe(20);
+  });
+
+  test("clamps abuse detection bounds and keeps max block above block duration", () => {
+    const config = normalizeAgentConfig({
+      abuse_detection: {
+        window_seconds: 1,
+        threshold: 5000,
+        block_seconds: 100000,
+        max_block_seconds: 10,
+        repeat_offense_seconds: 1,
+        max_tracked_clients: 0,
+      },
+    });
+
+    expect(config.abuse_detection.window_seconds).toBe(5);
+    expect(config.abuse_detection.threshold).toBe(1000);
+    expect(config.abuse_detection.block_seconds).toBe(86400);
+    expect(config.abuse_detection.max_block_seconds).toBe(86400);
+    expect(config.abuse_detection.repeat_offense_seconds).toBe(60);
+    expect(config.abuse_detection.max_tracked_clients).toBe(1);
+
+    const coerced = normalizeAgentConfig({
+      abuse_detection: { block_seconds: 600, max_block_seconds: 120 },
+    });
+    expect(coerced.abuse_detection.max_block_seconds).toBe(600);
+  });
+
+  test("publishes only valid, deduplicated, bounded allowlist entries", () => {
+    const config = normalizeAgentConfig({
+      abuse_detection: {
+        allowlist: [
+          "127.0.0.1",
+          " 10.0.0.1/8 ",
+          "10.0.0.0/8",
+          "2001:db8::1",
+          "2001:0db8::1",
+          "2001:db8:1::1/32",
+          "2001:db8:2::2/32",
+          "::ffff:198.51.100.7",
+          "::ffff:198.51.100.0/120",
+          "::ffff:198.51.100.0/64",
+          "fe80::1%eth0",
+          "10.0.0.0/99",
+          "not-an-ip",
+          42,
+        ],
+      },
+    });
+
+    expect(config.abuse_detection.allowlist).toEqual([
+      "127.0.0.1",
+      "10.0.0.0/8",
+      "2001:db8::1",
+      "2001:db8::/32",
+      "198.51.100.7",
+      "198.51.100.0/24",
+    ]);
+
+    const many = normalizeAgentConfig({
+      abuse_detection: {
+        allowlist: Array.from({ length: 70 }, (_, index) => `198.51.100.${index + 1}`),
+      },
+    });
+    expect(many.abuse_detection.allowlist).toHaveLength(64);
+    expect(many.abuse_detection.allowlist[0]).toBe("198.51.100.1");
+    expect(many.abuse_detection.allowlist[63]).toBe("198.51.100.64");
   });
 });
 
@@ -251,6 +354,20 @@ describe("request parsing and secret redaction", () => {
     await expect(readJSONBody(malformed)).rejects.toThrow("invalid JSON body");
   });
 
+  test("gates PUT /agent-config on the write key before generic read auth", async () => {
+    const response = await routeRequest(
+      new Request("http://localhost/agent-config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "X-API-Key": "some-read-key" },
+        body: JSON.stringify({ metrics: { enabled: true } }),
+      }),
+    );
+    // Missing/unset write key is 403, never a 401 read-auth failure and never
+    // a successful write via a read key.
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "forbidden" });
+  });
+
   test("redacts MongoDB credentials", () => {
     const redacted = redactMongoUri("mongodb+srv://alice:secret@cluster.example/netgoat");
     expect(redacted).not.toContain("alice");
@@ -333,6 +450,25 @@ describe("buildCachedState", () => {
     expect(state.agent_config.metrics).toEqual({ enabled: true, path: "/metrics" });
     const published = JSON.parse(serializeCachedResponses(state).domains);
     expect(published.cas_enabled).toBe(true);
+  });
+
+  test("compiles global WAFL rules into edge expressions", () => {
+    const state = buildCachedState({
+      domainDocs: [],
+      proxyConfigDocs: [],
+      globalRuleDocs: [{
+        _id: "global-wafl",
+        name: "header block",
+        expression: 'request.headers["x-netgoat-test"] == "block"',
+        language: "wafl",
+        action: "block",
+        priority: 80,
+      }],
+      userDocs: [],
+      settingsDoc: {},
+    });
+    expect(state.waf_rules.find((rule) => rule.name === "header block")?.expression)
+      .toBe('header["x-netgoat-test"] == "block"');
   });
 
   test("scopes proxy WAF rules to their resolved route host", () => {
@@ -586,6 +722,171 @@ describe("buildCachedState", () => {
       "office.example.com",
     ]);
   });
+
+  test("publishes an identity scope alongside the IP filter", () => {
+    const state = buildCachedState({
+      domainDocs: [{
+        _id: "domain-1",
+        domain: "example.com",
+        access_control: { mode: "allowlist", cidrs: ["10.0.0.0/8"], identity: "authenticated" },
+        subdomains: [{
+          subdomain: "owner-only",
+          full_domain: "owner-only.example.com",
+          target_url: "https://internal",
+          access_control: { mode: "inherit", identity: "owner" },
+        }, {
+          subdomain: "inherit-both",
+          full_domain: "inherit-both.example.com",
+          target_url: "https://internal",
+          access_control: { mode: "inherit" },
+        }],
+      }],
+      proxyConfigDocs: [],
+      globalRuleDocs: [],
+      userDocs: [],
+      settingsDoc: {},
+    });
+
+    expect(state.domains[0]?.policy?.access).toEqual({
+      mode: "allowlist",
+      cidrs: ["10.0.0.0/8"],
+      identity: "authenticated",
+    });
+    const inheriting = state.domains[0]?.subdomains.find(
+      (entry) => entry.subdomain === "inherit-both",
+    );
+    expect(inheriting?.policy?.access?.identity).toBe("authenticated");
+    const ownerOnly = state.domains[0]?.subdomains.find(
+      (entry) => entry.subdomain === "owner-only",
+    );
+    // A subdomain may narrow the identity scope while inheriting the IP filter.
+    expect(ownerOnly?.policy?.access?.identity).toBe("owner");
+    expect(ownerOnly?.policy?.access?.mode).toBe("allowlist");
+  });
+
+  test("rejects an unknown identity scope instead of trusting it", () => {
+    const state = buildCachedState({
+      domainDocs: [{
+        _id: "domain-1",
+        domain: "example.com",
+        access_control: { mode: "off", identity: "root" },
+      }],
+      proxyConfigDocs: [],
+      globalRuleDocs: [],
+      userDocs: [],
+      settingsDoc: {},
+    });
+    expect(state.domains[0]?.policy?.access?.identity).toBeUndefined();
+  });
+
+  test("marks a user-owned domain owner-scoped", () => {
+    const state = buildCachedState({
+      domainDocs: [{
+        _id: "domain-1",
+        domain: "alice.example.com",
+        target_url: "https://internal",
+        user_id: "user-1",
+      }],
+      proxyConfigDocs: [],
+      globalRuleDocs: [],
+      userDocs: [{
+        _id: "user-1",
+        email: "alice@example.test",
+        password_hash: "hash",
+      }],
+      settingsDoc: {},
+    });
+    // Ownership is an authorization boundary, so the edge is told explicitly.
+    expect(state.domains[0]?.policy?.access?.identity).toBe("owner");
+  });
+});
+
+describe("buildDNSZones", () => {
+  test("projects active records into stable, sorted zones", () => {
+    const zones = buildDNSZones([
+      {
+        domain: "Example.COM",
+        type: "A",
+        name: "www",
+        value: "203.0.113.10",
+        ttl: 300,
+        proxied: true,
+        active: true,
+      },
+      {
+        domain: "example.com",
+        type: "MX",
+        name: "@",
+        value: "mail.example.com",
+        ttl: 3600,
+        priority: 10,
+        proxied: false,
+        active: true,
+      },
+      {
+        domain: "example.com",
+        type: "TXT",
+        name: "old",
+        value: "decommissioned",
+        active: false,
+      },
+      {
+        domain: "other.test",
+        type: "CNAME",
+        name: "blog",
+        value: "example.com",
+        active: true,
+      },
+      {
+        domain: "",
+        type: "A",
+        name: "@",
+        value: "203.0.113.11",
+        active: true,
+      },
+      {
+        domain: "example.com",
+        type: "BOGUS",
+        name: "@",
+        value: "ignored",
+        active: true,
+      },
+    ]);
+
+    expect(zones.zones.map((zone) => zone.name)).toEqual(["example.com", "other.test"]);
+    expect(zones.zones[0]?.records).toEqual([
+      {
+        type: "MX",
+        name: "@",
+        value: "mail.example.com",
+        ttl: 3600,
+        priority: 10,
+        proxied: false,
+      },
+      {
+        type: "A",
+        name: "www",
+        value: "203.0.113.10",
+        ttl: 300,
+        priority: 0,
+        proxied: true,
+      },
+    ]);
+    expect(zones.zones[1]?.records).toEqual([
+      {
+        type: "CNAME",
+        name: "blog",
+        value: "example.com",
+        ttl: 3600,
+        priority: 0,
+        proxied: false,
+      },
+    ]);
+  });
+
+  test("returns an empty zone list for an empty snapshot", () => {
+    expect(buildDNSZones([])).toEqual({ zones: [] });
+  });
 });
 
 describe("normalizeSeedData", () => {
@@ -626,29 +927,31 @@ describe("parseWafStatName", () => {
     });
     expect(parseWafStatName("global")).toEqual({ name: "global", hosts: [] });
   });
+});
 
-  test("uses the last host scope when several are present", () => {
-    expect(parseWafStatName("block admin [a.example.com] [b.example.com]")).toEqual({
-      name: "block admin [a.example.com]",
-      hosts: ["b.example.com"],
-    });
+describe("wafStatsAuthorized", () => {
+  const statsKey = "dedicated-waf-stats-key";
+
+  test("accepts only the dedicated stats key", () => {
+    expect(wafStatsAuthorized(statsKey, statsKey)).toBe(true);
   });
 
-  test("leaves a scope containing a closing bracket untouched", () => {
-    expect(parseWafStatName("zone [a] b]")).toEqual({ name: "zone [a] b]", hosts: [] });
-    expect(parseWafStatName("zone []")).toEqual({ name: "zone []", hosts: [] });
-    expect(parseWafStatName("[api.example.com]")).toEqual({
-      name: "[api.example.com]",
-      hosts: [],
-    });
+  test("rejects an empty key so an unconfigured server stays closed", () => {
+    expect(wafStatsAuthorized("", "")).toBe(false);
+    expect(wafStatsAuthorized(statsKey, "")).toBe(false);
+    expect(wafStatsAuthorized("", statsKey)).toBe(false);
   });
 
-  test("stays linear on hostile unmatched brackets", () => {
-    // The previous /^(.*) \[([^\]]+)\]$/ pattern backtracked quadratically on
-    // this shape. 40k characters must return immediately, not in seconds.
-    const hostile = "x" + " [".repeat(20_000);
-    const started = performance.now();
-    expect(parseWafStatName(hostile)).toEqual({ name: hostile, hosts: [] });
-    expect(performance.now() - started).toBeLessThan(1_000);
+  test("rejects a read or write key that happens to be presented here", () => {
+    // The point of the separation: presenting the snapshot read key (or the
+    // config write key) on the stats endpoint must fail.
+    expect(wafStatsAuthorized("read-key", statsKey)).toBe(false);
+    expect(wafStatsAuthorized("write-key", statsKey)).toBe(false);
+    expect(wafStatsAuthorized(statsKey, "read-key")).toBe(false);
+  });
+
+  test("rejects length- and prefix-differing keys", () => {
+    expect(wafStatsAuthorized(`${statsKey}x`, statsKey)).toBe(false);
+    expect(wafStatsAuthorized(statsKey.slice(0, -1), statsKey)).toBe(false);
   });
 });

@@ -1,6 +1,9 @@
 #!/usr/bin/env bun
 import { timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import mongoose from "mongoose";
+import { compileAgentExpression } from "../../packages/wafl/src/index";
+import DNSRecordModel from "./models/DNSRecord";
 import DomainModel from "./models/Domain";
 import ProxyConfigModel from "./models/ProxyConfig";
 import SettingsModel from "./models/Settings";
@@ -22,9 +25,14 @@ interface Subdomain {
 type RouteKeyMode = "ip" | "host" | "route" | "global";
 type AccessMode = "off" | "allowlist" | "blocklist";
 
+/** Identity scopes the agent understands for a route. */
+type IdentityScope = "owner" | "authenticated" | "public";
+
 interface RouteAccess {
   mode: AccessMode;
   cidrs: string[];
+  /** Identity scope published to the agent. Omitted means the agent default. */
+  identity?: IdentityScope;
 }
 
 interface RoutePolicy {
@@ -142,6 +150,16 @@ interface AgentDynamicRulesConfig extends AgentToggle {
   max_execution_milliseconds: number;
 }
 
+interface AgentAbuseDetectionConfig extends AgentToggle {
+  window_seconds: number;
+  threshold: number;
+  block_seconds: number;
+  max_block_seconds: number;
+  repeat_offense_seconds: number;
+  max_tracked_clients: number;
+  allowlist: string[];
+}
+
 interface AgentConfig {
   cache: AgentToggle & {
     ttl_seconds: number;
@@ -163,6 +181,7 @@ interface AgentConfig {
     burst_bytes: number;
     key: AgentKeyMode;
   };
+  abuse_detection: AgentAbuseDetectionConfig;
   metrics: AgentToggle & {
     path: string;
   };
@@ -217,7 +236,13 @@ const MONGODB_URI = process.env.MONGODB_URI || "mongodb://localhost:27017";
 const MONGODB_DB = process.env.MONGODB_DB || "netgoat";
 const API_KEY = process.env.API_KEY || "";
 const DIAMOND_KEY = process.env.DIAMOND_KEY || "";
+const DNS_READ_KEY = process.env.DNS_READ_KEY || "";
 const CONFIG_WRITE_KEY = process.env.CONFIG_WRITE_KEY || "";
+// Writes a small, attacker-influenced monitoring sample (WAF eval timings) into
+// the config database. That is a write, so it gets its own credential: the read
+// key must stay read-only and the config-write key must stay out of the
+// Internet-facing proxy.
+const WAF_STATS_KEY = process.env.WAF_STATS_KEY || "";
 const ALLOW_UNAUTHENTICATED = process.env.ALLOW_UNAUTHENTICATED === "true";
 const POLL_INTERVAL = boundedInteger(process.env.POLL_INTERVAL, 5000, 250, 3600000);
 const MONGO_RETRY_INTERVAL = boundedInteger(process.env.MONGO_RETRY_INTERVAL, 10000, 1000, 3600000);
@@ -255,15 +280,15 @@ const defaultAgentConfig: AgentConfig = {
     max_body_bytes: 1048576,
   },
   rate_limit: {
-    enabled: false,
-    requests_per_minute: 60,
-    burst: 60,
+    enabled: true,
+    requests_per_minute: 1200,
+    burst: 200,
     key: "ip",
   },
   request_queue: {
-    enabled: false,
-    max_concurrent: 10,
-    max_queued: 100,
+    enabled: true,
+    max_concurrent: 256,
+    max_queued: 512,
     timeout_seconds: 5,
   },
   bandwidth: {
@@ -271,6 +296,16 @@ const defaultAgentConfig: AgentConfig = {
     bytes_per_second: 1048576,
     burst_bytes: 1048576,
     key: "ip",
+  },
+  abuse_detection: {
+    enabled: true,
+    window_seconds: 60,
+    threshold: 20,
+    block_seconds: 300,
+    max_block_seconds: 3600,
+    repeat_offense_seconds: 1800,
+    max_tracked_clients: 4096,
+    allowlist: [],
   },
   metrics: {
     enabled: false,
@@ -457,6 +492,209 @@ function normalizeDynamicRules(value: unknown, fallback: AgentDynamicRulesConfig
   };
 }
 
+const MAX_ABUSE_ALLOWLIST_ENTRIES = 64;
+const MAX_ABUSE_ALLOWLIST_ENTRY_LENGTH = 128;
+
+function maskIPv4(address: string, prefix: number): string {
+  const octets = address.split(".").map(Number);
+  let value = (((octets[0] << 24) >>> 0) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+  if (prefix === 0) {
+    value = 0;
+  } else {
+    value = (value & (0xffffffff << (32 - prefix))) >>> 0;
+  }
+  return [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255].join(".");
+}
+
+function parseIPv4Bytes(address: string): number[] | null {
+  const parts = address.split(".");
+  if (parts.length !== 4) return null;
+  const bytes: number[] = [];
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    bytes.push(value);
+  }
+  return bytes;
+}
+
+function parseIPv6Bytes(address: string): number[] | null {
+  let input = address;
+  const lastColon = input.lastIndexOf(":");
+  if (lastColon < 0) return null;
+  const tail = input.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const embedded = parseIPv4Bytes(tail);
+    if (!embedded) return null;
+    input = `${input.slice(0, lastColon + 1)}${((embedded[0] << 8) | embedded[1]).toString(16)}:${((embedded[2] << 8) | embedded[3]).toString(16)}`;
+  }
+  const halves = input.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tailGroups = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  let groups: string[];
+  if (halves.length === 2) {
+    const missing = 8 - head.length - tailGroups.length;
+    if (missing < 1) return null;
+    groups = [...head, ...Array<string>(missing).fill("0"), ...tailGroups];
+  } else {
+    groups = head;
+  }
+  if (groups.length !== 8) return null;
+  const bytes: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    const value = Number.parseInt(group, 16);
+    bytes.push((value >> 8) & 255, value & 255);
+  }
+  return bytes;
+}
+
+function isIPv4MappedBytes(bytes: number[]): boolean {
+  for (let index = 0; index < 10; index += 1) {
+    if (bytes[index] !== 0) return false;
+  }
+  return bytes[10] === 0xff && bytes[11] === 0xff;
+}
+
+function maskIPv6(bytes: number[], prefix: number): number[] {
+  const masked = bytes.slice();
+  const fullBytes = Math.floor(prefix / 8);
+  const remainingBits = prefix % 8;
+  if (fullBytes < 16) {
+    if (remainingBits > 0) {
+      masked[fullBytes] &= (0xff << (8 - remainingBits)) & 0xff;
+    }
+    for (let index = fullBytes + (remainingBits > 0 ? 1 : 0); index < 16; index += 1) {
+      masked[index] = 0;
+    }
+  }
+  return masked;
+}
+
+function formatIPv6(bytes: number[]): string {
+  const groups: string[] = [];
+  for (let index = 0; index < 16; index += 2) {
+    groups.push(((bytes[index] << 8) | bytes[index + 1]).toString(16));
+  }
+  let bestStart = -1;
+  let bestLength = 0;
+  for (let index = 0; index < 8; ) {
+    if (groups[index] !== "0") {
+      index += 1;
+      continue;
+    }
+    let end = index;
+    while (end < 8 && groups[end] === "0") end += 1;
+    if (end - index > bestLength) {
+      bestStart = index;
+      bestLength = end - index;
+    }
+    index = end;
+  }
+  if (bestLength < 2) return groups.join(":");
+  const left = groups.slice(0, bestStart).join(":");
+  const right = groups.slice(bestStart + bestLength).join(":");
+  return `${left}::${right}`;
+}
+
+function ipv6Key(bytes: number[]): string {
+  return bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function parseAbuseAllowlistEntry(value: unknown): { value: string; key: string } | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed || trimmed.length > MAX_ABUSE_ALLOWLIST_ENTRY_LENGTH) return null;
+  if (/[\u0000-\u001f\u007f\s%]/.test(trimmed)) return null;
+
+  const slash = trimmed.indexOf("/");
+  if (slash !== -1) {
+    if (trimmed.indexOf("/", slash + 1) !== -1) return null;
+    const address = trimmed.slice(0, slash);
+    const prefixText = trimmed.slice(slash + 1);
+    if (!/^\d{1,3}$/.test(prefixText)) return null;
+    const prefix = Number(prefixText);
+    const version = isIP(address);
+    if (version === 4) {
+      if (prefix > 32) return null;
+      const network = maskIPv4(address, prefix);
+      return { value: `${network}/${prefix}`, key: `${network}/${prefix}` };
+    }
+    if (version === 6) {
+      const bytes = parseIPv6Bytes(address);
+      if (!bytes) return null;
+      if (isIPv4MappedBytes(bytes)) {
+        // The Go agent unmaps IPv4-mapped prefixes and rejects those that
+        // cannot describe an IPv4 prefix. Publish the canonical IPv4 form.
+        if (prefix < 96) return null;
+        const mappedPrefix = prefix - 96;
+        const network = maskIPv4(bytes.slice(12).join("."), mappedPrefix);
+        return { value: `${network}/${mappedPrefix}`, key: `${network}/${mappedPrefix}` };
+      }
+      if (prefix > 128) return null;
+      const masked = maskIPv6(bytes, prefix);
+      return {
+        value: `${formatIPv6(masked)}/${prefix}`,
+        key: `${ipv6Key(masked)}/${prefix}`,
+      };
+    }
+    return null;
+  }
+
+  const version = isIP(trimmed);
+  if (version === 4) {
+    return { value: trimmed, key: `${maskIPv4(trimmed, 32)}/32` };
+  }
+  if (version === 6) {
+    const bytes = parseIPv6Bytes(trimmed);
+    if (!bytes) return null;
+    if (isIPv4MappedBytes(bytes)) {
+      const mapped = bytes.slice(12).join(".");
+      return { value: mapped, key: `${mapped}/32` };
+    }
+    return { value: formatIPv6(bytes), key: `${ipv6Key(bytes)}/128` };
+  }
+  return null;
+}
+
+function normalizeAbuseDetection(
+  value: unknown,
+  fallback: AgentAbuseDetectionConfig,
+): AgentAbuseDetectionConfig {
+  const raw = value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+  const blockSeconds = clampInt(raw.block_seconds, fallback.block_seconds, 1, 86400);
+  const maxBlockSeconds = Math.max(
+    blockSeconds,
+    clampInt(raw.max_block_seconds, fallback.max_block_seconds, 1, 604800),
+  );
+  const allowlist: string[] = [];
+  const seen = new Set<string>();
+  const candidates = Array.isArray(raw.allowlist)
+    ? raw.allowlist.slice(0, MAX_ABUSE_ALLOWLIST_ENTRIES * 4)
+    : [];
+  for (const candidate of candidates) {
+    if (allowlist.length >= MAX_ABUSE_ALLOWLIST_ENTRIES) break;
+    const parsed = parseAbuseAllowlistEntry(candidate);
+    if (!parsed || seen.has(parsed.key)) continue;
+    seen.add(parsed.key);
+    allowlist.push(parsed.value);
+  }
+  return {
+    enabled: boolValue(raw.enabled, fallback.enabled),
+    window_seconds: clampInt(raw.window_seconds, fallback.window_seconds, 5, 3600),
+    threshold: clampInt(raw.threshold, fallback.threshold, 1, 1000),
+    block_seconds: blockSeconds,
+    max_block_seconds: maxBlockSeconds,
+    repeat_offense_seconds: clampInt(raw.repeat_offense_seconds, fallback.repeat_offense_seconds, 60, 604800),
+    max_tracked_clients: clampInt(raw.max_tracked_clients, fallback.max_tracked_clients, 1, 1000000),
+    allowlist,
+  };
+}
+
 export function normalizeAgentConfig(input: unknown): AgentConfig {
   const base = cloneDefaultAgentConfig();
   const raw: AgentConfigInput = input && typeof input === "object" ? input as AgentConfigInput : {};
@@ -486,6 +724,7 @@ export function normalizeAgentConfig(input: unknown): AgentConfig {
       burst_bytes: clampInt(raw.bandwidth?.burst_bytes, base.bandwidth.burst_bytes, 1024, 10737418240),
       key: keyMode(raw.bandwidth?.key, base.bandwidth.key),
     },
+    abuse_detection: normalizeAbuseDetection(raw.abuse_detection, base.abuse_detection),
     metrics: {
       enabled: boolValue(raw.metrics?.enabled, base.metrics.enabled),
       path: safeMetricsPath(raw.metrics?.path, base.metrics.path),
@@ -951,7 +1190,17 @@ function parseAccessCidr(value: string): string | null {
   return null;
 }
 
-function normalizeAccessControl(value: unknown, allowInherit = false): { mode: string; cidrs: string[] } | undefined {
+const IDENTITY_SCOPES = new Set<string>(["owner", "authenticated", "public"]);
+
+function normalizeIdentityScope(value: unknown): IdentityScope | undefined {
+  const scope = textValue(value).toLowerCase();
+  return IDENTITY_SCOPES.has(scope) ? (scope as IdentityScope) : undefined;
+}
+
+function normalizeAccessControl(
+  value: unknown,
+  allowInherit = false
+): { mode: string; cidrs: string[]; identity?: IdentityScope } | undefined {
   const raw = asRecord(value);
   const mode = textValue(raw.mode).toLowerCase();
   const allowed = allowInherit
@@ -967,18 +1216,35 @@ function normalizeAccessControl(value: unknown, allowInherit = false): { mode: s
     cidrs.push(parsed);
     if (cidrs.length > MAX_ACCESS_CIDRS) return undefined;
   }
+  const identity = normalizeIdentityScope(raw.identity);
   const resolvedMode = allowed.has(mode) ? mode : allowInherit ? "inherit" : "off";
   if ((resolvedMode === "allowlist" || resolvedMode === "blocklist") && cidrs.length === 0) {
-    return undefined;
+    // An identity scope alone is still a meaningful access decision.
+    if (!identity) return undefined;
   }
-  return { mode: resolvedMode, cidrs };
+  return { mode: resolvedMode, cidrs, identity };
 }
 
-function publishedAccess(domainAccess: { mode: string; cidrs: string[] } | undefined, subdomainAccess?: { mode: string; cidrs: string[] }): RouteAccess | undefined {
+type NormalizedAccess = { mode: string; cidrs: string[]; identity?: IdentityScope };
+
+function publishedAccess(domainAccess: NormalizedAccess | undefined, subdomainAccess?: NormalizedAccess): RouteAccess | undefined {
+  // Mode and CIDRs come from whichever level defines them; identity is
+  // inherited from the domain unless the subdomain states its own scope.
   const selected = !subdomainAccess || subdomainAccess.mode === "inherit" ? domainAccess : subdomainAccess;
-  if (!selected || selected.mode === "off" || selected.mode === "inherit") return undefined;
-  if (selected.mode !== "allowlist" && selected.mode !== "blocklist") return undefined;
-  return { mode: selected.mode, cidrs: [...selected.cidrs] };
+  const identity = subdomainAccess?.identity ?? domainAccess?.identity;
+
+  let mode: string | undefined;
+  let cidrs: string[] = [];
+  if (selected && selected.mode !== "off" && selected.mode !== "inherit" &&
+      (selected.mode === "allowlist" || selected.mode === "blocklist")) {
+    mode = selected.mode;
+    cidrs = [...selected.cidrs];
+  }
+
+  if (!mode && !identity) return undefined;
+  const access: RouteAccess = mode ? { mode: mode as AccessMode, cidrs } : { mode: "off", cidrs };
+  if (identity) access.identity = identity;
+  return access;
 }
 
 function withAccess(policy: RoutePolicy | undefined, access: RouteAccess | undefined): RoutePolicy | undefined {
@@ -1090,7 +1356,17 @@ export function buildCachedState(documents: MongoStateDocuments): CachedState {
       }
     }
 
-    const domainAccess = normalizeAccessControl(doc.access_control);
+    let domainAccess = normalizeAccessControl(doc.access_control);
+    // An owned domain is owner-scoped by default: the agent rejects any other
+    // identity. Publishing the scope explicitly keeps the edge and the control
+    // plane reading from the same decision instead of two implicit defaults.
+    if (ownerID && agentUsersByID.has(ownerID) && !domainAccess?.identity) {
+      if (!domainAccess) {
+        domainAccess = { mode: "off", cidrs: [], identity: "owner" };
+      } else {
+        domainAccess.identity = "owner";
+      }
+    }
     const subdomains: Subdomain[] = [];
     for (const rawSubdomain of records(doc.subdomains)) {
       if (rawSubdomain.active === false) continue;
@@ -1173,16 +1449,87 @@ export function buildCachedState(documents: MongoStateDocuments): CachedState {
   };
 }
 
+const DNS_TYPES = new Set(["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"]);
+
+interface DNSZoneRecord {
+  type: string;
+  name: string;
+  value: string;
+  ttl: number;
+  priority: number;
+  proxied: boolean;
+}
+
+interface DNSZone {
+  name: string;
+  records: DNSZoneRecord[];
+}
+
+/**
+ * Projects active DNS record documents into the zone snapshot consumed by the
+ * authoritative DNS service. Runtime validation (RR syntax, CNAME conflicts,
+ * proxied addresses) stays in that service; this projection only guarantees
+ * stable ordering and bounded, safe values.
+ */
+export function buildDNSZones(documents: readonly unknown[]): { zones: DNSZone[] } {
+  const byZone = new Map<string, DNSZoneRecord[]>();
+  for (const raw of documents) {
+    const doc = asRecord(raw);
+    if (doc.active === false) continue;
+    const zone = textValue(doc.domain).toLowerCase().replace(/\.$/, "");
+    if (!zone) continue;
+    const type = textValue(doc.type).toUpperCase();
+    if (!DNS_TYPES.has(type)) continue;
+    const value = textValue(doc.value);
+    if (!value) continue;
+    const record: DNSZoneRecord = {
+      type,
+      name: textValue(doc.name) || "@",
+      value,
+      ttl: clampInt(doc.ttl, 3600, 1, 86400),
+      priority: clampInt(doc.priority, 0, 0, 65535),
+      proxied: doc.proxied === true,
+    };
+    const records = byZone.get(zone);
+    if (records) records.push(record);
+    else byZone.set(zone, [record]);
+  }
+
+  const zones: DNSZone[] = [...byZone.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, records]) => ({
+      name,
+      records: records.sort((left, right) =>
+        left.name.localeCompare(right.name) ||
+        left.type.localeCompare(right.type) ||
+        left.value.localeCompare(right.value),
+      ),
+    }));
+  return { zones };
+}
+
 function normalizeWafRule(rule: PlainRecord, scopeId: string, scopeHosts?: string[]): WafRule | null {
   if (rule.enabled === false) return null;
   const name = textValue(rule.name);
-  const expression = textValue(rule.expression);
+  let expression = textValue(rule.expression);
   if (!name || !expression) return null;
   if (scopeId && (!scopeHosts || scopeHosts.length === 0)) return null;
   const rawAction = textValue(rule.action).toUpperCase();
-  const action = rawAction === "ALLOW" || rawAction === "LOG" || rawAction === "BLOCK"
+  const language = textValue(rule.language);
+  if (language === "wafl" && !["ALLOW", "LOG", "BLOCK"].includes(rawAction)) {
+    throw new Error(`WAFL rule '${name}' uses action '${rawAction || "(empty)"}', which the current edge runtime cannot enforce.`);
+  }
+  const action = rawAction === "ALLOW" || rawAction === "LOG" || rawAction === "BLOCK" || rawAction === "CHALLENGE"
     ? rawAction
     : "BLOCK";
+  if (language === "wafl") {
+    const compiled = compileAgentExpression(expression);
+    if (!compiled.expression) {
+      const diagnostic = compiled.diagnostics.find((item) => item.severity === "error");
+      throw new Error(`WAFL rule '${name}' cannot be sent to the edge: ${diagnostic?.code ?? "INVALID_EXPRESSION"} ${diagnostic?.message ?? "invalid expression"}`);
+    }
+    expression = compiled.expression;
+  }
   const rawPriority = Number(rule.priority);
   return {
     id: idValue(rule._id, idValue(rule.id, name)),
@@ -1207,7 +1554,7 @@ async function pullFromMongo(): Promise<CachedState | null> {
           .select("_id domain_id subdomain upstream_servers enabled")
           .lean(),
         WAFRuleModel.find({ enabled: { $ne: false } })
-          .select("_id name expression action priority proxy_config_id enabled")
+          .select("_id name expression action priority proxy_config_id enabled language")
           .sort({ priority: -1, name: 1 })
           .lean(),
         UserModel.find({ banned: { $ne: true } })
@@ -1321,6 +1668,13 @@ function checkAuth(request: Request): boolean {
   return matchesKey(request, readKeys);
 }
 
+// The authoritative DNS service uses a dedicated key so it never needs access
+// to the broader read snapshot (which contains TLS keys and password hashes).
+function checkDNSAuth(request: Request): boolean {
+  if (!DNS_READ_KEY) return false;
+  return safeEqual(request.headers.get("X-DNS-API-Key") || "", DNS_READ_KEY);
+}
+
 // Writes reconfigure every edge agent, so they always require the dedicated
 // write key. Without one configured the endpoint stays closed rather than
 // falling back to read credentials or to unauthenticated access.
@@ -1329,6 +1683,21 @@ function checkWriteAuth(request: Request): boolean {
     return false;
   }
   return matchesKey(request, [CONFIG_WRITE_KEY]);
+}
+
+// WAF statistics are the only per-request mutation the edge proxy performs, so
+// they use a key that grants nothing else. A read key must not be usable here:
+// publishing the snapshot and mutating the config database are different
+// privileges.
+export function wafStatsAuthorized(presented: string, configured: string): boolean {
+  return safeEqual(presented, configured);
+}
+
+function checkWafStatsAuth(request: Request): boolean {
+  if (!WAF_STATS_KEY) {
+    return false;
+  }
+  return wafStatsAuthorized(request.headers.get("X-Waf-Stats-Key") || "", WAF_STATS_KEY);
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -1429,28 +1798,15 @@ export async function readJSONBody(request: Request): Promise<unknown> {
 
 export function parseWafStatName(name: string): { name: string; hosts: string[] } {
   const trimmed = name.trim();
-  // Parsed by hand rather than with /^(.*) \[([^\]]+)\]$/: that pattern
-  // backtracks over every " [" occurrence when the input does not match,
-  // which is quadratic on attacker-controlled rule names. lastIndexOf is
-  // linear and gives the same greedy "last bracket wins" result.
-  if (!trimmed.endsWith("]")) {
+  const match = trimmed.match(/^(.*) \[([^\]]+)\]$/);
+  if (!match || !match[1] || !match[2]) {
     return { name: trimmed, hosts: [] };
   }
-  const close = trimmed.length - 1;
-  const open = trimmed.lastIndexOf(" [", close);
-  if (open <= 0) {
-    return { name: trimmed, hosts: [] };
-  }
-  const base = trimmed.slice(0, open).trim();
-  const hostsPart = trimmed.slice(open + 2, close);
-  if (!base || !hostsPart || hostsPart.includes("]")) {
-    return { name: trimmed, hosts: [] };
-  }
-  const hosts = hostsPart
+  const hosts = match[2]
     .split(",")
     .map((host) => host.trim().toLowerCase())
     .filter(Boolean);
-  return { name: base, hosts };
+  return { name: match[1].trim(), hosts };
 }
 
 export async function applyWafRuleStats(body: unknown): Promise<{ updated: number; persisted: boolean }> {
@@ -1533,33 +1889,101 @@ async function saveAgentConfig(agentConfig: AgentConfig): Promise<boolean> {
   return persisted;
 }
 
-async function routeRequest(request: Request): Promise<Response> {
+export async function routeRequest(request: Request): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
+
+  // Health endpoints stay public so dashboards, load balancers, and Compose
+  // healthchecks work without distributing API keys. They expose only cached
+  // counts and never sensitive configuration.
+  if (path === "/" || path === "/health") {
+    if (request.method !== "GET") return methodNotAllowed(["GET"]);
+    return jsonResponse({
+      status: "ok",
+      service: "netgoat-stream-server",
+      version: "1.0.0",
+      uptime: process.uptime(),
+      mongo: connected,
+      domains_cached: cachedState.domains.length,
+      rules_cached: cachedState.waf_rules.length,
+      users_cached: cachedState.users.length,
+      cas_enabled: cachedState.cas_enabled,
+      agent_config_cached: true,
+      auth_required: Boolean(API_KEY || DIAMOND_KEY) || !ALLOW_UNAUTHENTICATED,
+      config_write_enabled: Boolean(CONFIG_WRITE_KEY),
+      dns_read_enabled: Boolean(DNS_READ_KEY),
+      last_pulled: cachedState.last_pulled.toISOString(),
+    });
+  }
+
+  if (path === "/dns/zones") {
+    if (request.method !== "GET") return methodNotAllowed(["GET"]);
+    if (!checkDNSAuth(request)) return unauthorized();
+    if (!connected) {
+      // An empty snapshot would wipe the DNS service's last valid zones, so
+      // report unavailability and let it retry instead.
+      return jsonResponse({ error: "dns snapshot unavailable" }, 503);
+    }
+    try {
+      const records = await DNSRecordModel.find({ active: { $ne: false } })
+        .select("domain type name value ttl priority proxied active")
+        .sort({ domain: 1, name: 1, type: 1 })
+        .lean();
+      return jsonResponse(buildDNSZones(records));
+    } catch (error) {
+      LOG.error(`Failed to build DNS snapshot: ${errorMessage(error)}`);
+      return jsonResponse({ error: "dns snapshot unavailable" }, 503);
+    }
+  }
+
+  // WAF stats are gated by their own credential, before the generic read-key
+  // check, so a read key cannot mutate the config database.
+  if (path === "/waf-stats") {
+    if (request.method !== "POST") return methodNotAllowed(["POST"]);
+    if (!checkWafStatsAuth(request)) return unauthorized();
+    try {
+      const parsedBody = await readJSONBody(request);
+      const result = await applyWafRuleStats(parsedBody);
+      return jsonResponse(result);
+    } catch (error) {
+      if (error instanceof RequestError) {
+        return jsonResponse({ error: error.publicMessage }, error.status);
+      }
+      LOG.error(`Failed to store WAF stats: ${errorMessage(error)}`);
+      return jsonResponse({ error: "waf stats unavailable" }, 503);
+    }
+  }
+
+  // PUT /agent-config is gated solely by the dedicated write key, before the
+  // generic read-key check: a write key alone must authorize writes, and a
+  // read key must never authorize them.
+  if (path === "/agent-config" && request.method === "PUT") {
+    if (!checkWriteAuth(request)) return forbidden();
+    try {
+      const parsedBody = await readJSONBody(request);
+      if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
+        throw new RequestError(400, "request body must be a JSON object");
+      }
+      const body = asRecord(parsedBody);
+      const candidate = body.agent_config ?? body;
+      if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
+        throw new RequestError(400, "agent_config must be an object");
+      }
+      const agentConfig = normalizeAgentConfig(candidate);
+      const persisted = await saveAgentConfig(agentConfig);
+      return jsonResponse({ agent_config: cachedState.agent_config, persisted });
+    } catch (error) {
+      if (error instanceof RequestError) {
+        return jsonResponse({ error: error.publicMessage }, error.status);
+      }
+      LOG.error(`Failed to save agent config: ${errorMessage(error)}`);
+      return jsonResponse({ error: "agent_config persistence unavailable" }, 503);
+    }
+  }
 
   if (!checkAuth(request)) return unauthorized();
 
   switch (path) {
-    case "/health":
-    case "/": {
-      if (request.method !== "GET") return methodNotAllowed(["GET"]);
-      return jsonResponse({
-        status: "ok",
-        service: "netgoat-stream-server",
-        version: "1.0.0",
-        uptime: process.uptime(),
-        mongo: connected,
-        domains_cached: cachedState.domains.length,
-        rules_cached: cachedState.waf_rules.length,
-        users_cached: cachedState.users.length,
-        cas_enabled: cachedState.cas_enabled,
-        agent_config_cached: true,
-        auth_required: Boolean(API_KEY || DIAMOND_KEY) || !ALLOW_UNAUTHENTICATED,
-        config_write_enabled: Boolean(CONFIG_WRITE_KEY),
-        last_pulled: cachedState.last_pulled.toISOString(),
-      });
-    }
-
     case "/domains": {
       if (request.method !== "GET") {
         return methodNotAllowed(["GET"]);
@@ -1568,33 +1992,10 @@ async function routeRequest(request: Request): Promise<Response> {
     }
 
     case "/agent-config": {
-      if (request.method === "GET") {
-        return jsonBodyResponse(cachedResponseBodies.agentConfig);
-      }
-      if (request.method !== "PUT") {
+      if (request.method !== "GET") {
         return methodNotAllowed(["GET", "PUT"]);
       }
-      if (!checkWriteAuth(request)) return forbidden();
-      try {
-        const parsedBody = await readJSONBody(request);
-        if (parsedBody === null || typeof parsedBody !== "object" || Array.isArray(parsedBody)) {
-          throw new RequestError(400, "request body must be a JSON object");
-        }
-        const body = asRecord(parsedBody);
-        const candidate = body.agent_config ?? body;
-        if (candidate === null || typeof candidate !== "object" || Array.isArray(candidate)) {
-          throw new RequestError(400, "agent_config must be an object");
-        }
-        const agentConfig = normalizeAgentConfig(candidate);
-        const persisted = await saveAgentConfig(agentConfig);
-        return jsonResponse({ agent_config: cachedState.agent_config, persisted });
-      } catch (error) {
-        if (error instanceof RequestError) {
-          return jsonResponse({ error: error.publicMessage }, error.status);
-        }
-        LOG.error(`Failed to save agent config: ${errorMessage(error)}`);
-        return jsonResponse({ error: "agent_config persistence unavailable" }, 503);
-      }
+      return jsonBodyResponse(cachedResponseBodies.agentConfig);
     }
 
     case "/users": {
@@ -1602,23 +2003,6 @@ async function routeRequest(request: Request): Promise<Response> {
         return methodNotAllowed(["GET"]);
       }
       return jsonBodyResponse(cachedResponseBodies.users);
-    }
-
-    case "/waf-stats": {
-      if (request.method !== "POST") {
-        return methodNotAllowed(["POST"]);
-      }
-      try {
-        const parsedBody = await readJSONBody(request);
-        const result = await applyWafRuleStats(parsedBody);
-        return jsonResponse(result);
-      } catch (error) {
-        if (error instanceof RequestError) {
-          return jsonResponse({ error: error.publicMessage }, error.status);
-        }
-        LOG.error(`Failed to store WAF stats: ${errorMessage(error)}`);
-        return jsonResponse({ error: "waf stats unavailable" }, 503);
-      }
     }
 
     default:
@@ -1657,9 +2041,11 @@ async function main() {
 
   LOG.info(`Stream server listening on http://${HOST}:${PORT}`);
   LOG.info(`MongoDB: ${redactMongoUri(MONGODB_URI)}  Poll: ${POLL_INTERVAL}ms`);
-  LOG.info(`Endpoints: GET /health  GET /domains  GET /users  GET/PUT /agent-config  POST /waf-stats`);
+  LOG.info(`Endpoints: GET /health  GET /domains  GET /users  GET/PUT /agent-config  POST /waf-stats  GET /dns/zones`);
   LOG.info(`API auth: ${API_KEY || DIAMOND_KEY ? "configured" : ALLOW_UNAUTHENTICATED ? "disabled by ALLOW_UNAUTHENTICATED" : "required but missing keys"}`);
+  LOG.info(`DNS read key: ${DNS_READ_KEY ? "configured" : "not set — GET /dns/zones is disabled"}`);
   LOG.info(`Config write key: ${CONFIG_WRITE_KEY ? "configured" : "not set — PUT /agent-config is disabled"}`);
+  LOG.info(`WAF stats key: ${WAF_STATS_KEY ? "configured" : "not set — POST /waf-stats is disabled"}`);
   LOG.info(`Seed file: ${SEED_FILE}  (${cachedState.domains.length} domains, ${cachedState.waf_rules.length} rules)`);
 }
 

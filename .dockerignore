@@ -6,4 +6,4 @@ node_modules
 *.md
 **/*.test.ts
 scripts/
-README.md
+Dockerfile
